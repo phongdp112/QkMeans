@@ -20,3 +20,6 @@ Thumbs.db
 
 # Environment variables
 .env
+# Kết quả thí nghiệm (sinh lại bằng python main.py experiment ...)
+results/
+.pytest_cache/

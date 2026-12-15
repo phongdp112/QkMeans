@@ -1,0 +1,10 @@
+# Đã chạy thử với Python 3.13 và đúng các phiên bản ghi bên phải.
+numpy>=1.26            # 2.5.5
+pandas>=2.2            # 3.1.2
+scipy>=1.11            # 1.18.1
+scikit-learn>=1.4      # 1.9.1
+matplotlib>=3.8        # 3.11.2
+qiskit>=2.0            # 2.6.3
+qiskit-aer>=0.15       # 0.18.4
+qiskit-ibm-runtime>=0.40.1   # 0.52.1 (máy IBM thật, thiết bị giả FakeKingston)
+pytest>=8              # 9.2.0
