@@ -29,7 +29,9 @@ Bốn yêu cầu và chỗ đáp ứng:
 | `utility/measures.py` | `SSE`, `check_similarity` của code gốc và bộ chỉ tiêu so sánh | `utility/measures.py` |
 | `utility/stats.py`, `utility/report.py` | thống kê ghép cặp; bảng, biểu đồ, `report.html` | (mới) |
 | `main.py` | điểm vào dòng lệnh | `main.py`, `test.py` |
-| `tests/` | 74 phép kiểm (khoảng 20 giây) | (mới) |
+| `hardware.py`, `utility/hardware_report.py` | mọi pipeline trên máy IBM thật, đặt cạnh đúng các mạch đó trên giả lập | `test_real_hardware` trong `test.py` |
+| `HUONG_DAN_CHAY.md` | hướng dẫn cài đặt và chạy từng bước, từ giả lập tới máy thật | (mới) |
+| `tests/` | 88 phép kiểm (khoảng 30 giây); 3 phép so với repo gốc bị bỏ qua nếu không có repo đó | (mới) |
 
 `Qram.py` (bản trùng, chưa xong) đã bỏ.
 
@@ -37,13 +39,16 @@ Bốn yêu cầu và chỗ đáp ứng:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-pytest -q                                                # 74 passed, khoảng 20 giây
+pip install -r requirements-lock.txt                     # đúng các phiên bản đã thử (Python 3.12 trở lên)
+python -m pytest -q                                      # 85 passed, 3 skipped; khoảng 30 giây
 ```
 
-Đã chạy với Python 3.13, qiskit 2.6.3, qiskit-aer 0.18.4, qiskit-ibm-runtime 0.52.1, scikit-learn 1.9.1,
-pandas 3.1.2. Code gốc viết cho qiskit 0.39 (`from qiskit import Aer, execute`, `IBMQ.load_account()`); các API này
-không còn từ Qiskit 1.0 nên hai bộ mã không chạy chung một môi trường được.
+Đã chạy với Python 3.13, qiskit 2.6.3, qiskit-aer 0.18.4, qiskit-ibm-runtime 0.53.0, scikit-learn 1.10.0,
+pandas 3.1.2 (25/12/2026). Python 3.11: dùng `requirements.txt`. Từng bước chi tiết, từ cài đặt tới máy IBM thật:
+`HUONG_DAN_CHAY.md`.
+
+Code gốc viết cho qiskit 0.39 (`from qiskit import Aer, execute`, `IBMQ.load_account()`); các API này không còn từ
+Qiskit 1.0 nên hai bộ mã không chạy chung một môi trường được.
 
 Phép kiểm `test_original_circuit_equals_paper_code` so mạch của mã này với mạch dựng bằng `QRAM.py` của repo gốc.
 Nó tìm repo gốc ở `../QKmeans-original` hoặc đường dẫn trong biến `QKMEANS_ORIGINAL`; không thấy thì bỏ qua:
@@ -155,24 +160,33 @@ Không có thiết bị QRAM vật lý nào để thuê; "chạy trên QRAM th�
 được gửi lên QPU thật của IBM. Gói miễn phí Open Plan cho 10 phút QPU mỗi chu kỳ 28 ngày, máy Heron r2 `ibm_kingston`
 có trong gói này; Open Plan không gửi được job theo session nên mã dùng job mode.
 
-Chạy thật:
-
-```python
-from qiskit_ibm_runtime import QiskitRuntimeService
-QiskitRuntimeService.save_account(channel='ibm_quantum_platform', token='API_KEY', instance='CRN', overwrite=True)
-```
+Chạy thật mọi pipeline bằng `hardware.py`. File này gom các mạch giống nhau của nhiều pipeline, nên 15 pipeline × 3 cấu
+trúc trên 12 bản ghi IRIS cần 13 job, khoảng 5,5 phút QPU theo ước tính (gửi riêng từng pipeline: khoảng 11,5 phút):
 
 ```bash
-python main.py run --quantization 1 --pipeline A+B+C --backend ibm            # dry run: chỉ ước tính phút QPU
-python main.py run --quantization 1 --pipeline A+B+C --backend ibm --ibm-real --max-iterations 1
-python main.py experiment ibm                                   # một bước gán trên 12 bản ghi, chỉ ước tính
-python main.py experiment ibm --ibm-real --ibm-backend ibm_kingston   # gửi job thật (khoảng 2 phút QPU theo ước tính)
+python hardware.py check                          # tài khoản, máy dùng được, phút còn lại
+python hardware.py plan                           # đếm job, mạch, ước tính giây QPU; không gửi gì
+python hardware.py sim                            # cùng các mạch đó trên giả lập lý tưởng và FakeKingston
+python hardware.py real --device ibm_kingston     # gửi job; bị ngắt thì chạy lại đúng lệnh này
+python hardware.py compare                        # vẽ lại results/hardware/report.html
 ```
 
-Dry run biên dịch mạch lên thiết bị (hoặc FakeKingston khi chưa có tài khoản) và ước tính thời gian QPU theo công thức
-khoảng 2 giây mỗi job cộng 0,35 ms mỗi shot. Theo công thức đó, một vòng gán q1:1 trên IRIS đầy đủ (450 mạch × 1024 shot)
-cần khoảng 2,7 phút QPU, nên với 10 phút mỗi chu kỳ hãy chạy một bước gán trên tập con (thí nghiệm `ibm`) thay vì cả thuật toán.
-`'local_fake': 'FakeKingston'` trong `conf['ibm']` chạy đúng đường mã Sampler trên thiết bị giả tại máy để thử trước.
+Ước tính theo công thức nhanh của IBM: khoảng 2 giây mỗi job cộng 0,35 ms mỗi shot. Trọn thuật toán của riêng pipeline gốc
+(q1:1, 150 bản ghi IRIS, 5 vòng) đã cần khoảng 14 phút QPU, nên phần máy thật mặc định là một bước gán trên 12 bản ghi;
+`--full` chạy trọn thuật toán trên dữ liệu đã giảm bằng hướng E; `--full --pipelines all --shots-base 256` chạy trọn thuật
+toán cho cả 15 pipeline trên 150 bản ghi, khoảng 110 phút QPU. Đường gửi job đã thử trên thiết bị giả
+(`python hardware.py real --local FakeKingston`), chưa chạy trên QPU thật.
+
+Hai lệnh cũ vẫn dùng được, mỗi vòng gán chờ kết quả rồi mới đi tiếp và không lưu dở dang:
+
+```bash
+python main.py run --quantization 1 --pipeline A+B+C --backend ibm            # dry run: chỉ ước tính giây QPU
+python main.py run --quantization 1 --pipeline A+B+C --backend ibm --ibm-real --max-iterations 1
+python main.py experiment ibm                                   # một bước gán trên 12 bản ghi, chỉ ước tính
+```
+
+Sửa ngày 25/12/2026: từ qiskit-ibm-runtime 0.52, một job chỉ nhận một mức shot, nên hướng D trên `--backend ibm` bị lỗi ở
+vòng lấy mẫu thứ hai. `backend.py` nay tách mỗi mức shot thành một job.
 
 ## 7. Thí nghiệm dựng sẵn (`config.EXPERIMENTS`)
 

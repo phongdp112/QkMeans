@@ -355,14 +355,14 @@ class IBMBackend(Backend):
                 sampler.options.twirling.enable_measure = True
         except AttributeError:
             print('[ibm] phiên bản Sampler này không có tuỳ chọn dynamical_decoupling/twirling; chạy không dùng')
-        job = sampler.run([(c, None, s) for c, s in zip(isa, shots)])
-        res = job.result()
-        out = [counts_to_vector(res[k].data.bit.get_counts(), jobs[k]['layout'].nbits) for k in range(len(jobs))]
-        try:
-            usage = job.usage()
-        except Exception:
-            usage = None
-        self.log['jobs'].append({'job_id': getattr(job, 'job_id', lambda: 'local')(), 'usage_seconds': usage})
+        out = [None] * len(jobs)
+        for s, idx in _group_by_shots(jobs).items():      # từ runtime 0.52, một job chỉ nhận một mức shot
+            job = sampler.run([isa[k] for k in idx], shots=s)
+            res = job.result()
+            for n, k in enumerate(idx):
+                out[k] = counts_to_vector(res[n].data.bit.get_counts(), jobs[k]['layout'].nbits)
+            self.log['jobs'].append({'job_id': getattr(job, 'job_id', lambda: 'local')(),
+                                     'usage_seconds': _usage(job)})
         self._account(jobs, t0)
         return out
 
@@ -385,3 +385,11 @@ def make_backend(conf):
     if kind == 'ibm':
         return IBMBackend(conf.get('ibm', {}), conf.get('optimization_level', 3))
     raise ValueError("backend không hợp lệ: " + str(kind))
+
+
+def _usage(job):
+    """Số giây QPU đã tính cho một job; None nếu nơi chạy không báo (thiết bị giả tại máy)."""
+    try:
+        return job.usage()
+    except Exception:
+        return None
