@@ -1,25 +1,28 @@
-"""Mọi pipeline trên máy IBM thật, đặt cạnh ĐÚNG các mạch đó trên giả lập, rồi lập bảng so sánh.
+"""Mọi pipeline trên máy lượng tử thật, đặt cạnh ĐÚNG các mạch đó trên giả lập, rồi lập bảng so sánh.
 
-    python hardware.py check                          kiểm tra tài khoản IBM: máy dùng được, hàng đợi, phút còn lại
-    python hardware.py plan                           đếm mạch, job, ước tính giây QPU (không gửi gì)
-    python hardware.py sim                            chạy trên giả lập lý tưởng và giả lập nhiễu FakeKingston
-    python hardware.py real --device ibm_kingston     gửi lên máy thật; bị ngắt thì chạy lại đúng lệnh này
-    python hardware.py compare                        vẽ lại bảng, biểu đồ, results/hardware/report.html
+    python hardware.py login       đăng nhập Quantum Inspire (mở trình duyệt); làm lại khi báo hết hạn
+    python hardware.py check       các máy dùng được, trạng thái, hàng đợi
+    python hardware.py test        gửi 5 mạch nhỏ lên máy thật để thử đường truyền
+    python hardware.py plan        đếm mạch, lượt gửi, ước tính thời gian (không gửi gì)
+    python hardware.py sim         chạy trên giả lập lý tưởng và giả lập nhiễu FakeTuna17
+    python hardware.py real        gửi lên máy thật Tuna-17; bị ngắt thì chạy lại đúng lệnh này
+    python hardware.py compare     vẽ lại bảng, biểu đồ, results/hardware/report.html
+
+Máy mặc định là Tuna-17 của Quantum Inspire (hardware_qi.py). Máy IBM vẫn dùng được: thêm --device ibm_kingston vào
+check và real, --fake FakeKingston vào sim.
 
 Mặc định là MỘT BƯỚC GÁN: tâm k-means++ (hạt giống 123), 12 bản ghi chọn đều theo lớp, luật shot của bài
 (1024 / K*1024 / K*M1*1024), qM:k với M1 = 2. Thêm --full để chạy trọn thuật toán (nên dùng với hướng E).
 
 Kho shot dùng chung. Nhiều pipeline chạy cùng một mạch và chỉ khác cách giải mã (original, A, RM), hoặc chỉ khác
 số shot (D). Mỗi mạch vì vậy chỉ chạy một lần; kết quả từng shot được lưu theo thứ tự đo, và mỗi pipeline đọc dãy
-đó từ đầu, đúng số shot của nó. Nhờ vậy các pipeline được so trên cùng dữ liệu đo, và số phút QPU giảm nhiều lần.
-Các pipeline chạy song song theo nhịp: mọi mạch đang cần được gom thành một job cho mỗi cấu trúc và mức shot.
+đó từ đầu, đúng số shot của nó. Nhờ vậy các pipeline được so trên cùng dữ liệu đo, và số lần chạy máy giảm nhiều lần.
+Các pipeline chạy song song theo nhịp: mọi mạch đang cần được gom lại theo cấu trúc và mức shot rồi gửi một đợt.
 
 Hướng E trong một bước gán: giảm dữ liệu trên cả bộ (32 từ mã, hoặc PCA) rồi chỉ chạy phần ứng với 12 bản ghi.
 """
 import argparse
 import copy
-import hashlib
-import json
 import os
 import sys
 import threading
@@ -33,138 +36,19 @@ import pandas as pd  # noqa: E402
 
 import config  # noqa: E402
 from QKmeans import DEFAULT_CONF, QKmeans, parse_pipeline  # noqa: E402
-from backend import Backend, FakeDeviceBackend, IBMBackend, _measure_map, _twoq, exact_probs  # noqa: E402
+from backend import Backend, FakeDeviceBackend, IBMBackend, exact_probs  # noqa: E402
+import hardware_qi as qi  # noqa: E402
 from dataset import reduce_data  # noqa: E402
 from experiments import STRUCT, get_dataset, get_reference, stratified  # noqa: E402
+from hardware_base import (SECONDS_PER_JOB, SECONDS_PER_SHOT, Device, ExactDevice, Lost, Stop, Store, _isa_info,  # noqa: E402
+                           circuit_key)
 from utility import measures  # noqa: E402
 
 OUT = os.path.join('results', 'hardware')
 STEP_PIPELINES = ['original', 'A', 'RM', 'B', 'C:ucry', 'C', 'C:cap', 'D', 'E', 'E:pca', 'A+C', 'A+D', 'A+B+C',
                   'A+B+C+RM', 'A+B+C+D']
 FULL_PIPELINES = ['E', 'A+B+C+E+RM']
-SECONDS_PER_JOB, SECONDS_PER_SHOT = 2.0, 3.5e-4       # công thức ước nhanh của IBM
 KEYS = ['env', 'dataset', 'structure', 'pipeline', 'seed', 'n_records', 'M1', 'shots_base']
-
-
-class Stop(Exception):
-    """Dừng có kế hoạch (chạm trần phút QPU, job hỏng): phần đã đo vẫn được lưu."""
-
-
-class Lost(Stop):
-    """Mất kết nối khi chờ job. Job vẫn còn ở IBM, nên không gửi lại."""
-
-
-# =============================================================================================
-# Kho shot
-# =============================================================================================
-def circuit_key(job):
-    """Mã của một mạch: hai job sinh ra cùng một mạch thì cùng mã. Cờ chồng chập đều (hướng B) chỉ tính khi
-    nó thật sự đổi mạch (số trạng thái không phải lũy thừa của 2)."""
-    L = job['layout']
-
-    def uneven(flag, n, q):
-        return bool(flag and 1 < n < 2 ** q)
-    head = (L.structure, L.loader, L.D, L.K_loaded, L.M_loaded, L.n_i, L.n_c, L.n_m, uneven(L.esis_c, L.K_loaded, L.n_c),
-            uneven(L.esis_m, L.M_loaded, L.n_m), uneven(L.esis_i, L.D, L.n_i))
-    h = hashlib.sha1(repr(head).encode())
-    for a in (job['records'], job['centroids']):
-        h.update((np.round(np.asarray(a, dtype=float), 12) + 0.0).tobytes())
-    return h.hexdigest()[:16]
-
-
-class Store:
-    """Mã mạch -> kết quả đo của từng shot, theo thứ tự đo. folder=None: chỉ giữ trong bộ nhớ."""
-
-    def __init__(self, folder=None):
-        self.dir, self.shots, self.info, self.jobs = folder, {}, {}, []
-        if folder and os.path.exists(os.path.join(folder, 'jobs.json')):
-            with open(os.path.join(folder, 'jobs.json'), encoding='utf-8') as f:
-                saved = json.load(f)
-            self.info, self.jobs = saved['circuits'], saved['jobs']
-            if os.path.exists(os.path.join(folder, 'shots.npz')):
-                with np.load(os.path.join(folder, 'shots.npz')) as z:
-                    self.shots = {k: z[k] for k in z.files}
-
-    def have(self, key):
-        return len(self.shots.get(key, ()))
-
-    def add(self, key, outcomes, at=None):
-        """Nối shot mới vào cuối dãy; at: ghi từ vị trí này, để lấy lại một job hai lần không nhân đôi shot."""
-        old, new = self.shots.get(key, np.zeros(0, np.uint32))[:at], np.asarray(outcomes, dtype=np.uint32)
-        self.shots[key] = np.concatenate([old, new])
-
-    def save(self, with_shots=True):
-        """Ghi file tạm rồi đổi tên, nên tắt máy giữa chừng không làm hỏng dữ liệu đã có."""
-        if not self.dir:
-            return
-        os.makedirs(self.dir, exist_ok=True)
-        if with_shots:
-            tmp = os.path.join(self.dir, 'shots_tmp.npz')
-            np.savez_compressed(tmp, **self.shots)
-            os.replace(tmp, os.path.join(self.dir, 'shots.npz'))
-        tmp = os.path.join(self.dir, 'jobs_tmp.json')
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({'jobs': self.jobs, 'circuits': self.info}, f, indent=1)
-        os.replace(tmp, os.path.join(self.dir, 'jobs.json'))
-
-
-# =============================================================================================
-# Nơi chạy mạch
-# =============================================================================================
-class Device:
-    """Nhận các mạch còn thiếu shot, gom thành job (một cấu trúc, một mức shot mỗi job) rồi chạy."""
-    MAX_CIRCUITS = 500                                 # chia nhỏ job lớn: tải lên nhẹ, một job hỏng thì mất ít
-
-    def __init__(self, store):
-        self.store, self.sent = store, []              # sent: các job của lần chạy lệnh này
-
-    def fill(self, requests):
-        """requests: mã mạch -> {'job', 'builder', 'need' (tổng số shot phải có), 'rule' (luật của bài), 'tag'}."""
-        groups = {}
-        for key, r in requests.items():
-            n = r['need'] - self.store.have(key)
-            if n > 0:                                  # hai mức shot mỗi cấu trúc để số job ít; shot dư để dành cho D
-                level = next((s for s in (r['rule'] // 4, r['rule']) if n <= s), n)
-                groups.setdefault((r['tag'], level), []).append((key, r))
-        n = self.MAX_CIRCUITS
-        self.run([(tag, level, items[i:i + n]) for (tag, level), items in groups.items() for i in range(0, len(items), n)])
-
-    def book(self, tag, level, items):
-        rec = {'what': ' '.join(map(str, tag)), 'circuits': len(items), 'shots_per_circuit': int(level),
-               'qpu_seconds_est': round(SECONDS_PER_JOB + SECONDS_PER_SHOT * level * len(items), 1),
-               'keys': [k for k, _ in items], 'start': [self.store.have(k) for k, _ in items]}
-        self.sent.append(rec)
-        return rec
-
-    def run(self, groups):
-        raise NotImplementedError
-
-
-class ExactDevice(Device):
-    """Mạch lý tưởng: lấy mẫu từ phân bố đo chính xác (backend 'exact' của bộ mã)."""
-    name = 'exact'
-
-    def __init__(self, store):
-        super().__init__(store)
-        self.rng = {}
-
-    def run(self, groups):
-        for tag, level, items in groups:
-            self.book(tag, level, items)
-            for key, r in items:
-                rng = self.rng.setdefault(key, np.random.default_rng(int(key, 16)))
-                P = exact_probs(r['job']['layout'], r['job']['records'], r['job']['centroids'])
-                self.store.add(key, rng.choice(len(P), size=level, p=P))
-                self.store.info[key] = {'readout': [0.0] * r['job']['layout'].nbits, 'twoq': None, 'depth': None}
-
-
-def _isa_info(isa, nbits, target):
-    """Lỗi đọc đã hiệu chuẩn của qubit ứng với từng bit (hướng RM), số cổng 2 qubit và độ sâu sau biên dịch."""
-    err = [0.0] * nbits
-    for cb, q in _measure_map(isa).items():
-        props = target['measure'].get((q,)) if 'measure' in target else None
-        err[cb] = float(props.error) if props is not None and props.error is not None else 0.0
-    return {'readout': err, 'twoq': _twoq(isa), 'depth': isa.depth()}
 
 
 class FakeDevice(Device):
@@ -321,7 +205,7 @@ class Reader(Backend):
         self.hub.wait(self, {key: {'job': j, 'builder': builder, 'need': end[key], 'rule': self.rule, 'tag': self.tag}
                              for key, j, _, _ in plan})
         self.pos, out = end, []
-        self.errors = deque(store.info[key]['readout'] for key, _, _, _ in plan)
+        self.errors = deque(store.info[key] for key, _, _, _ in plan)
         for key, j, a, b in plan:
             cnt = np.bincount(store.shots[key][a:b], minlength=2 ** j['layout'].nbits).astype(float)
             self.jobs_seen[key], self.seen[key] = j, self.seen.get(key, 0) + cnt
@@ -329,8 +213,8 @@ class Reader(Backend):
         return out
 
     def readout_error(self, layout):                   # _run_jobs gọi đúng một lần cho mỗi job, theo thứ tự
-        p = np.asarray(self.errors.popleft())
-        return p, p
+        i = self.errors.popleft()                      # Quantum Inspire đo riêng hai chiều; IBM chỉ cho một số chung
+        return np.asarray(i.get('p01', i['readout'])), np.asarray(i.get('p10', i['readout']))
 
 
 class Hub:
@@ -485,7 +369,7 @@ def run_env(a, device):
         hub.run(tasks, on_done)
         note = hub.note
     except KeyboardInterrupt:
-        note = 'bị ngắt. Job đã gửi vẫn chạy trên máy IBM; chạy lại đúng lệnh này để lấy kết quả.'
+        note = 'bị ngắt. Việc đã gửi vẫn chạy trên máy thật; chạy lại đúng lệnh này để lấy kết quả.'
     print('[' + device.name + '] xong ' + str(len(rows)) + '/' + str(len(cases)) + ' cấu hình'
           + ('' if note is None else '. Dừng: ' + note), flush=True)
     return pd.DataFrame(rows), note
@@ -507,20 +391,29 @@ def save_rows(a, rows):
 # =============================================================================================
 # Lệnh
 # =============================================================================================
+def is_ibm(a):
+    """Lệnh nhắm tới máy IBM (--device ibm_..., --local FakeKingston) hay Quantum Inspire (mặc định)."""
+    name = a.local or a.device
+    return name.lower().startswith('ibm') or (name.startswith('Fake') and name != qi.FakeTuna.name)
+
+
 def cmd_plan(a):
     a.out = None
     device = ExactDevice(Store())
     df, _ = run_env(a, device)
     t = pd.DataFrame(device.sent)
     t['structure'] = [w.split(' ')[1] for w in t.what]
-    g = t.groupby('structure', sort=False).agg(job=('circuits', 'size'), mach=('circuits', 'sum'),
-                                               giay_QPU=('qpu_seconds_est', 'sum'))
-    g['shot'] = (t.circuits * t.shots_per_circuit).groupby(t.structure).sum()
-    print('\nGộp mạch dùng chung (cách hardware.py gửi):')
-    print(g[['job', 'mach', 'shot', 'giay_QPU']].to_string())
+    t['shots'] = t.circuits * t.shots_per_circuit
+    print('\nMạch phải chạy, sau khi gộp mạch dùng chung:')
+    print(t.groupby('structure', sort=False).agg(mach=('circuits', 'sum'), shot=('shots', 'sum')).to_string())
+    print('Tổng: ' + str(int(t.circuits.sum())) + ' mạch, ' + str(int(t.shots.sum())) + ' shot.')
+    if not is_ibm(a):
+        qi.estimate(device.sent)
+        print('Hướng D trên máy có nhiễu thường cần thêm vài lượt.')
+        return t
     total = t.qpu_seconds_est.sum()
     alone = df.shots.sum() * SECONDS_PER_SHOT + df.rounds.sum() * SECONDS_PER_JOB if not a.full else np.nan
-    print('Tổng: ' + str(len(t)) + ' job, ' + str(int(t.circuits.sum())) + ' mạch, ~' + str(round(total)) + ' giây QPU ≈ '
+    print('Trên IBM: ' + str(len(t)) + ' job, ~' + str(round(total)) + ' giây QPU ≈ '
           + str(round(total / 60, 1)) + ' phút' + ('' if a.full else '; nếu gửi riêng từng pipeline: ~' + str(round(alone / 60, 1))
                                                    + ' phút') + '.')
     print('Ước tính theo công thức nhanh của IBM: 2 giây mỗi job + 0,35 ms mỗi shot. Hướng D trên máy có nhiễu thường cần '
@@ -530,33 +423,77 @@ def cmd_plan(a):
 
 def cmd_sim(a):
     run_env(a, ExactDevice(Store()))
-    folder = os.path.join(a.out, a.fake + ('_full' if a.full else ''))
-    run_env(a, FakeDevice(Store(folder), a.fake))
+    store = Store(os.path.join(a.out, a.fake + ('_full' if a.full else '')))
+    run_env(a, qi.FakeTuna(store) if a.fake == qi.FakeTuna.name else FakeDevice(store, a.fake))
     cmd_compare(a)
 
 
 def cmd_real(a):
     if a.local:
         a.out = os.path.join('results', 'hardware_thu')
-    try:
-        device = IBMDevice(None, a.device, a.instance, a.local, a.max_seconds, not a.no_dd)
-    except Exception as exc:
-        sys.exit('Không kết nối được máy ' + str(a.device) + ' (' + type(exc).__name__ + ': ' + str(exc)[:300] + ').\n'
-                 'Chạy: python hardware.py check')
+    device = ibm_device(a) if is_ibm(a) else qi_device(a)
     device.store = Store(os.path.join(a.out, device.name + ('_full' if a.full else '')))
-    if not a.local:
-        device.left = show_quota(device.service)
     try:
         device.resume()
     except Stop as exc:
         sys.exit(str(exc))
     except KeyboardInterrupt:
-        sys.exit('Bị ngắt khi đang chờ job cũ; chạy lại đúng lệnh này để chờ tiếp.')
+        sys.exit('Bị ngắt khi đang chờ kết quả cũ; chạy lại đúng lệnh này để chờ tiếp.')
     _, note = run_env(a, device)
-    used = [r.get('qpu_seconds') for r in device.store.jobs if r['status'] == 'done']
-    print('QPU đã dùng cho thư mục này: ' + str(round(sum(u for u in used if u), 1)) + ' giây (' + str(len(used)) + ' job).')
+    used = [r.get('qpu_seconds') for r in device.store.jobs if r['status'] in ('done', 'partial')]
+    print(('Tập dượt tại máy, không có gì được gửi đi. ' if a.local else '') + 'Thời gian máy chạy cho thư mục này: '
+          + str(round(sum(u for u in used if u), 1)).replace('.', ',') + ' giây (' + str(len(used)) + (' job)' if is_ibm(a) else ' lượt)')
+          + (', là ước tính.' if a.local else '.'))
     cmd_compare(a)
     if note:
+        sys.exit(1)
+
+
+def ibm_device(a):
+    try:
+        device = IBMDevice(None, a.device, a.instance, a.local, a.max_seconds, not a.no_dd)
+    except Exception as exc:
+        sys.exit('Không kết nối được máy ' + str(a.device) + ' (' + type(exc).__name__ + ': ' + str(exc)[:300] + ').\n'
+                 'Chạy: python hardware.py check --device ' + str(a.device))
+    if not a.local:
+        device.left = show_quota(device.service)
+    return device
+
+
+def qi_device(a):
+    try:
+        device = qi.QIDevice(None, qi.local_or_remote(a), calibrate=not a.no_calibration)
+    except Stop as exc:
+        sys.exit('Không chạy được: ' + str(exc))
+    device.say(qi.situation(device.info) + ('. Lượt gửi sẽ chờ tới khi hiệu chuẩn xong, có lúc vài giờ' if
+                                            device.info['status'] == 'calibrating' else ''))
+    return device
+
+
+def cmd_login(a):
+    try:
+        qi.login()
+    except Stop as exc:
+        sys.exit(str(exc))
+    print('Xong. Xem các máy: python hardware.py check')
+
+
+def cmd_test(a):
+    """Năm mạch nhỏ lên máy thật: đường truyền, thứ tự bit, góc quay, cz, và một mạch A+B+C."""
+    try:
+        ds = get_dataset('iris')
+        qk = QKmeans(ds, _conf(a, 'iris', 1, 'A+B+C', config.SEEDS[0]))
+        qk.prepare(get_reference(ds, config.PAPER_CONF['K'], config.SEEDS[0])['C0'], records=[0])
+        made = [(j, exact_probs(j['layout'], j['records'], j['centroids'])) for j in qk._jobs_fixed(qk.X, qk.centroids)[0]]
+        job, right = max(made, key=lambda m: m[1].max())      # phân bố lệch nhất: nhiễu làm nó phẳng đi nên dễ thấy nhất
+        good = qi.self_test(qi.local_or_remote(a), (qk.make_circuit(job), right))
+    except qi.Full:
+        sys.exit('Hàng đợi của tài khoản đang đầy. Chờ các job cũ xong rồi chạy lại.')
+    except Stop as exc:
+        sys.exit(str(exc))
+    except KeyboardInterrupt:
+        sys.exit('Đã ngừng chờ.')
+    if not good:
         sys.exit(1)
 
 
@@ -575,6 +512,11 @@ def show_quota(service):
 
 
 def cmd_check(a):
+    if not is_ibm(a):
+        try:
+            return qi.check()
+        except Stop as exc:
+            sys.exit(str(exc))
     from qiskit_ibm_runtime import QiskitRuntimeService, __version__
     print('qiskit-ibm-runtime ' + __version__)
     try:
@@ -593,12 +535,13 @@ def cmd_compare(a):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description='Mọi pipeline trên máy IBM thật và trên giả lập, cùng các mạch')
-    ap.add_argument('cmd', choices=['check', 'plan', 'sim', 'real', 'compare'])
-    ap.add_argument('--device', default='ibm_kingston', help='tên máy IBM (xem: python hardware.py check)')
-    ap.add_argument('--instance', default=None, help='CRN hoặc tên instance nếu tài khoản có nhiều instance')
-    ap.add_argument('--local', default=None, help='chạy thử đường gửi job trên thiết bị giả, ví dụ FakeKingston')
-    ap.add_argument('--fake', default='FakeKingston', help='thiết bị giả của lệnh sim')
+    ap = argparse.ArgumentParser(description='Mọi pipeline trên máy lượng tử thật và trên giả lập, cùng các mạch')
+    ap.add_argument('cmd', choices=['login', 'check', 'test', 'plan', 'sim', 'real', 'compare'])
+    ap.add_argument('--device', default='Tuna-17', help='máy chạy: Tuna-17, qx (giả lập của Quantum Inspire) hoặc tên máy IBM')
+    ap.add_argument('--local', default=None, help='tập dượt đường gửi tại máy, không cần tài khoản: FakeTuna17 hoặc FakeKingston')
+    ap.add_argument('--fake', default=qi.FakeTuna.name, help='giả lập nhiễu của lệnh sim: FakeTuna17 hoặc FakeKingston')
+    ap.add_argument('--no-calibration', action='store_true', help='Quantum Inspire: bỏ bước đo lỗi đọc và lỗi cz trước khi chạy')
+    ap.add_argument('--instance', default=None, help='IBM: CRN hoặc tên instance nếu tài khoản có nhiều instance')
     ap.add_argument('--datasets', default='iris', help='iris | wine | iris,wine')
     ap.add_argument('--structures', default='1,2,3', help='1 = q1:1, 2 = q1:k, 3 = qM:k')
     ap.add_argument('--pipelines', default=None, help="cách nhau bằng dấu phẩy, ví dụ 'original,A+B+C'; all = cả 15 pipeline")
@@ -608,8 +551,8 @@ def main(argv=None):
     ap.add_argument('--shots-base', type=int, default=1024)
     ap.add_argument('--full', action='store_true', help='chạy trọn thuật toán thay vì một bước gán')
     ap.add_argument('--max-iterations', type=int, default=config.PAPER_CONF['max_iterations'])
-    ap.add_argument('--max-seconds', type=float, default=540, help='trần giây QPU ước tính của một lần chạy lệnh real')
-    ap.add_argument('--no-dd', action='store_true', help='tắt dynamical decoupling')
+    ap.add_argument('--max-seconds', type=float, default=540, help='IBM: trần giây QPU ước tính của một lần chạy lệnh real')
+    ap.add_argument('--no-dd', action='store_true', help='IBM: tắt dynamical decoupling')
     ap.add_argument('--out', default=OUT)
     a = ap.parse_args(argv)
     a.datasets = a.datasets.split(',')
@@ -620,7 +563,8 @@ def main(argv=None):
         a.pipelines = a.pipelines.split(',') if a.pipelines else (FULL_PIPELINES if a.full else STEP_PIPELINES)
     for p in a.pipelines:
         parse_pipeline(p)                              # báo lỗi sớm nếu gõ sai tên
-    return {'check': cmd_check, 'plan': cmd_plan, 'sim': cmd_sim, 'real': cmd_real, 'compare': cmd_compare}[a.cmd](a)
+    return {'login': cmd_login, 'check': cmd_check, 'test': cmd_test, 'plan': cmd_plan, 'sim': cmd_sim, 'real': cmd_real,
+            'compare': cmd_compare}[a.cmd](a)
 
 
 if __name__ == '__main__':

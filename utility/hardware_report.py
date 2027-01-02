@@ -5,6 +5,7 @@
                                               và mức shot một nhóm hàng)
     tables/tai_nguyen_<bộ dữ liệu>.csv, .md   shot, mạch, số vòng gửi, cổng 2 qubit, độ sâu
     tables/tron_thuat_toan.csv, .md           kết quả --full (nếu có)
+    tables/hieu_chuan.csv, .md                lỗi đọc từng qubit, lỗi cz từng cặp đo ngay trước khi chạy (Quantum Inspire)
     figures/sai_so_q_<bộ dữ liệu>.png, figures/gan_dung_<bộ dữ liệu>.png, figures/ari_<bộ dữ liệu>.png (--full)
 """
 import glob
@@ -20,20 +21,20 @@ from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
 from utility.report import BASE_COLOR, CSS, GRID, INK, INK2, PALETTE, STRUCTS, SURF, WIDTH, _df_html, _figure
 from utility.report import _order, _save, _save_table, _suptitle, render_index
 
-IDEAL = 'exact'
+IDEAL, EMULATORS = 'exact', ('Fake', 'QX')
 
 
 def env_label(env):
     if env == IDEAL:
         return 'Lý tưởng'
-    return ('Giả lập ' if env.startswith('Fake') else 'Máy thật ') + env
+    return ('Giả lập ' if env.startswith(EMULATORS) else 'Máy thật ') + env
 
 
 def _envs(values):
     """Thứ tự cột: lý tưởng, các thiết bị giả, các máy thật."""
     v = sorted(set(values))
-    return [e for e in v if e == IDEAL] + [e for e in v if e.startswith('Fake')] + \
-           [e for e in v if e != IDEAL and not e.startswith('Fake')]
+    return [e for e in v if e == IDEAL] + [e for e in v if e.startswith(EMULATORS)] + \
+           [e for e in v if e != IDEAL and not e.startswith(EMULATORS)]
 
 
 def _vn(x, nd=3):
@@ -84,7 +85,7 @@ def _dots(df, metric, pipes, path, xlabel, title, log=False, ceiling=False):
         if e == IDEAL:
             marks[e] = dict(marker='o', facecolor=SURF, edgecolor=INK2, s=20, zorder=3)
         else:
-            marks[e] = dict(marker='s' if e.startswith('Fake') else 'D', facecolor=PALETTE[k], edgecolor=SURF, s=24,
+            marks[e] = dict(marker='s' if e.startswith(EMULATORS) else 'D', facecolor=PALETTE[k], edgecolor=SURF, s=24,
                             zorder=4 + k)
             k += 1
     fig, axes = plt.subplots(1, len(structs), figsize=(WIDTH, 0.25 * len(pipes) + 0.8), sharey=True, sharex=True,
@@ -150,9 +151,9 @@ def render(out_dir):
     from hardware import FULL_PIPELINES, STEP_PIPELINES
     fig_dir = os.path.join(out_dir, 'figures')
     os.makedirs(fig_dir, exist_ok=True)
-    parts = ['<h1>Cùng các mạch trên giả lập và trên máy IBM</h1>']
+    parts = ['<h1>Cùng các mạch trên giả lập và trên máy lượng tử thật</h1>']
     if step is not None:
-        real = [e for e in _envs(step.env) if e != IDEAL and not e.startswith('Fake')]
+        real = [e for e in _envs(step.env) if e != IDEAL and not e.startswith(EMULATORS)]
         if not real:
             parts.append("<p class='note'><b>Chưa có số liệu máy thật.</b> Trang này mới có phần giả lập; chạy "
                          '<code>python hardware.py real</code> để thêm cột máy thật.</p>')
@@ -211,17 +212,33 @@ def render(out_dir):
                                      + ' hạt giống, ' + str(base) + ' shot mỗi cặp' + ('' if M1 is None else ', qM:k với M1 = ' + str(M1))
                                      + '. ARI = 1: ra đúng cách phân cụm của k-Means; 0: như chia ngẫu nhiên.'))
         parts.append(_df_html(t.round(3)))
-    jobs = []
+    jobs, chips = [], []
     for p in sorted(glob.glob(os.path.join(out_dir, '*', 'jobs.json'))):
         with open(p, encoding='utf-8') as f:
-            for j in json.load(f)['jobs']:
+            saved = json.load(f)
+            for c in saved.get('calibration', []):
+                where = {'Máy': os.path.basename(os.path.dirname(p)), 'Đo lúc': c['time']}
+                chips += [{**where, 'Vị trí': 'qubit ' + str(q), '0 đọc thành 1 (%)': 100 * a, '1 đọc thành 0 (%)': 100 * b}
+                          for q, (a, b) in enumerate(zip(c['p01'], c['p10']))]
+                chips += [{**where, 'Vị trí': 'cặp ' + '-'.join(map(str, e)), 'Lỗi cz (%)': 100 * v} for e, v in c['cz']]
+            for j in saved['jobs']:
                 jobs.append({'Máy': os.path.basename(os.path.dirname(p)), 'Mã job': j['job_id'], 'Nội dung': j['what'],
                              'Mạch': j['circuits'], 'Shot mỗi mạch': j['shots_per_circuit'], 'QPU ước tính (s)': j['qpu_seconds_est'],
                              'QPU thật (s)': j.get('qpu_seconds'), 'Trạng thái': j['status'], 'Gửi lúc': j['sent_at']})
+    if chips:
+        t = pd.DataFrame(chips).round(2)
+        _save_table(t, out_dir, 'hieu_chuan')
+        last = t[t['Đo lúc'] == t['Đo lúc'].iloc[-1]]
+        q, e = last[last['Vị trí'].str.startswith('qubit')], last[last['Vị trí'].str.startswith('cặp')]
+        parts.append('<h2>Hiệu chuẩn ' + html.escape(t['Máy'].iloc[-1] + ', lần cuối ' + t['Đo lúc'].iloc[-1]) + "</h2><p class='note'>Chương trình đo các số "
+                     'này ngay trước khi chạy, dùng để đặt mạch vào vùng chip tốt nhất và để RM sửa số đếm. Mọi lần đo nằm ở '
+                     'tables/hieu_chuan.csv.</p>' + _df_html(q.drop(columns=['Máy', 'Đo lúc', 'Lỗi cz (%)']))
+                     + _df_html(e[['Vị trí', 'Lỗi cz (%)']].sort_values('Lỗi cz (%)')))
     if jobs:
         t = pd.DataFrame(jobs)
         _save_table(t, out_dir, 'job_da_gui')
-        parts.append('<h2>Các job đã gửi lên máy thật</h2>' + _df_html(t))
+        fake = all(m.startswith(EMULATORS) for m in t['Máy'])
+        parts.append('<h2>' + ('Các lượt đã chạy, chỉ trên giả lập' if fake else 'Các lượt đã gửi lên máy thật') + '</h2>' + _df_html(t))
     parts.append("<h2>Cách đọc</h2><ul class='note'><li><b>Gán đúng</b>: tỉ lệ bản ghi được gán tâm gần nhất trong không gian "
                  'z-score, tức đúng như bước gán của k-Means với cùng tâm.</li><li><b>Trần</b>: gán đúng của chính luật giải mã khi '
                  'shot vô hạn và không nhiễu.</li><li><b>Sai số q</b>: RMSE giữa q̂ = n1/(n0 + n1) và q đúng, trên mọi ô (bản ghi, tâm).'
@@ -232,7 +249,7 @@ def render(out_dir):
     path = os.path.join(out_dir, 'report.html')
     with open(path, 'w', encoding='utf-8') as f:
         f.write("<!doctype html><html lang='vi'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,"
-                "initial-scale=1'><title>" + html.escape('Giả lập và máy IBM') + '</title><style>' + CSS
+                "initial-scale=1'><title>" + html.escape('Giả lập và máy lượng tử thật') + '</title><style>' + CSS
                 + '</style></head><body><main>' + '\n'.join(parts) + '</main></body></html>')
     render_index(os.path.dirname(os.path.abspath(out_dir)))
     return path

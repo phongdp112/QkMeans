@@ -29,22 +29,31 @@ Bốn yêu cầu và chỗ đáp ứng:
 | `utility/measures.py` | `SSE`, `check_similarity` của code gốc và bộ chỉ tiêu so sánh | `utility/measures.py` |
 | `utility/stats.py`, `utility/report.py` | thống kê ghép cặp; bảng, biểu đồ, `report.html` | (mới) |
 | `main.py` | điểm vào dòng lệnh | `main.py`, `test.py` |
-| `hardware.py`, `utility/hardware_report.py` | mọi pipeline trên máy IBM thật, đặt cạnh đúng các mạch đó trên giả lập | `test_real_hardware` trong `test.py` |
+| `hardware.py`, `utility/hardware_report.py` | mọi pipeline trên máy lượng tử thật, đặt cạnh đúng các mạch đó trên giả lập | `test_real_hardware` trong `test.py` |
+| `hardware_qi.py` | máy thật Tuna-17 của Quantum Inspire: biên dịch sang rz, ry, cz, hiệu chuẩn, gửi theo lượt, giả lập `FakeTuna17` | (mới) |
+| `hardware_base.py` | phần chung của hai file trên: mã mạch, kho shot, khuôn của một nơi chạy | (mới) |
 | `HUONG_DAN_CHAY.md` | hướng dẫn cài đặt và chạy từng bước, từ giả lập tới máy thật | (mới) |
-| `tests/` | 88 phép kiểm (khoảng 30 giây); 3 phép so với repo gốc bị bỏ qua nếu không có repo đó | (mới) |
+| `tests/` | 150 phép kiểm (khoảng 2 phút); 3 phép so với repo gốc và 2 phép cần `qxelarator` bị bỏ qua nếu không có chúng | (mới) |
 
 `Qram.py` (bản trùng, chưa xong) đã bỏ.
 
 ## 2. Cài đặt
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -r requirements-lock.txt                     # đúng các phiên bản đã thử (Python 3.12 trở lên)
-python -m pytest -q                                      # 85 passed, 3 skipped; khoảng 30 giây
+python3.13 -m venv .venv && source .venv/bin/activate   # Windows: py -3.13 -m venv .venv rồi .venv\Scripts\activate
+pip install -r requirements-qi.txt                       # Python 3.12 hoặc 3.13; đủ cho giả lập và máy thật Tuna-17
+python -m pytest -q                                      # 145 passed, 5 skipped; khoảng 2 phút
 ```
 
-Đã chạy với Python 3.13, qiskit 2.6.3, qiskit-aer 0.18.4, qiskit-ibm-runtime 0.53.0, scikit-learn 1.10.0,
-pandas 3.1.2 (25/12/2026). Python 3.11: dùng `requirements.txt`. Từng bước chi tiết, từ cài đặt tới máy IBM thật:
+Ba file yêu cầu thư viện:
+
+| File | Dùng khi | Python | Qiskit |
+|---|---|---|---|
+| `requirements-qi.txt` | giả lập và máy thật của Quantum Inspire | 3.12, 3.13 | 2.3.1 |
+| `requirements-lock.txt` | giả lập và máy IBM | 3.12 trở lên | 2.6.3 |
+| `requirements.txt` | giả lập và máy IBM, không khoá phiên bản | 3.11 trở lên | 2.x |
+
+Đã chạy toàn bộ phép kiểm với hai file đầu trên Python 3.13 (02/01/2027). Từng bước chi tiết, từ cài đặt tới máy thật:
 `HUONG_DAN_CHAY.md`.
 
 Code gốc viết cho qiskit 0.39 (`from qiskit import Aer, execute`, `IBMQ.load_account()`); các API này không còn từ
@@ -153,29 +162,39 @@ Luật dừng giữ đúng code (Frobenius tuyệt đối trên tâm đã nhúng
 | `exact` | phân bố đo chính xác của mạch lý tưởng (công thức đóng, đã kiểm bằng `Statevector` tới 1e-9 cho mọi cấu trúc × bộ nạp × chồng chập × tiền xử lý), lấy mẫu đa thức | lưới nhiều hạt giống; nhanh |
 | `aer` | mạch Qiskit thật trên `AerSimulator` lý tưởng | xác nhận bằng mạch thật |
 | `aer_noise` | như trên với nhiễu khử cực `p1`, `p2` và lỗi đọc `readout` | độ bền với nhiễu |
-| `fake` | biên dịch lên thiết bị IBM giả (sơ đồ nối, tập cổng, nhiễu hiệu chuẩn), chạy trên Aer | gần máy thật, không tốn phút QPU |
+| `fake` | biên dịch lên thiết bị IBM giả (sơ đồ nối, tập cổng, nhiễu hiệu chuẩn), chạy trên Aer | gần máy IBM thật, không tốn phút QPU |
 | `ibm` | máy IBM thật qua `qiskit-ibm-runtime` (Sampler, job mode) | "QRAM thật": mạch FF-QRAM chạy trên QPU thật |
 
 Không có thiết bị QRAM vật lý nào để thuê; "chạy trên QRAM thật" ở đây nghĩa là mạch FF-QRAM (hoặc bộ nạp của hướng C)
-được gửi lên QPU thật của IBM. Gói miễn phí Open Plan cho 10 phút QPU mỗi chu kỳ 28 ngày, máy Heron r2 `ibm_kingston`
-có trong gói này; Open Plan không gửi được job theo session nên mã dùng job mode.
+được gửi lên một QPU thật.
 
 Chạy thật mọi pipeline bằng `hardware.py`. File này gom các mạch giống nhau của nhiều pipeline, nên 15 pipeline × 3 cấu
-trúc trên 12 bản ghi IRIS cần 13 job, khoảng 5,5 phút QPU theo ước tính (gửi riêng từng pipeline: khoảng 11,5 phút):
+trúc trên 12 bản ghi IRIS chỉ cần 405 mạch. Máy mặc định là Tuna-17 của Quantum Inspire (QuTech, Hà Lan): 17 qubit siêu
+dẫn, tài khoản miễn phí, không trừ hạn mức.
 
 ```bash
-python hardware.py check                          # tài khoản, máy dùng được, phút còn lại
-python hardware.py plan                           # đếm job, mạch, ước tính giây QPU; không gửi gì
-python hardware.py sim                            # cùng các mạch đó trên giả lập lý tưởng và FakeKingston
-python hardware.py real --device ibm_kingston     # gửi job; bị ngắt thì chạy lại đúng lệnh này
+python hardware.py login                          # đăng nhập, mở trình duyệt
+python hardware.py check                          # các máy, trạng thái, hàng đợi
+python hardware.py test                           # 5 mạch nhỏ: thử đường gửi, thứ tự bit, góc quay, cz
+python hardware.py plan                           # đếm mạch, lượt gửi, ước tính thời gian; không gửi gì
+python hardware.py sim                            # cùng các mạch đó trên giả lập lý tưởng và FakeTuna17
+python hardware.py real                           # gửi lên Tuna-17; bị ngắt thì chạy lại đúng lệnh này
 python hardware.py compare                        # vẽ lại results/hardware/report.html
 ```
 
-Ước tính theo công thức nhanh của IBM: khoảng 2 giây mỗi job cộng 0,35 ms mỗi shot. Trọn thuật toán của riêng pipeline gốc
-(q1:1, 150 bản ghi IRIS, 5 vòng) đã cần khoảng 14 phút QPU, nên phần máy thật mặc định là một bước gán trên 12 bản ghi;
-`--full` chạy trọn thuật toán trên dữ liệu đã giảm bằng hướng E; `--full --pipelines all --shots-base 256` chạy trọn thuật
-toán cho cả 15 pipeline trên 150 bản ghi, khoảng 110 phút QPU. Đường gửi job đã thử trên thiết bị giả
-(`python hardware.py real --local FakeKingston`), chưa chạy trên QPU thật.
+Lệnh `real` gửi khoảng 93 lượt, mỗi lượt tối đa 5 mạch: ước tính 46 phút tới 2,3 giờ, chưa tính hàng đợi. Trước khi gửi, nó đo
+lỗi đọc của từng qubit và lỗi cz của từng cặp bằng 8 mạch nhỏ, đặt mạch vào vùng chip tốt nhất, và đo lại mỗi 45 phút; hướng
+RM dùng chính các số đo này. Mạch chỉ gồm rz, ry, cz với góc là bội của 5 độ, đúng lưới góc của chip. `FakeTuna17` là mô hình
+nhiễu đơn giản dựng theo số đo trên chip thật của một người dùng, không phải số hiệu chuẩn của QuTech.
+
+Đường gửi đã thử bằng chính thư viện của Quantum Inspire với một dịch vụ giả chạy tại máy (`tests/fake_service.py`), gồm cả rớt
+mạng, hết hạn đăng nhập, hàng đợi đầy và mạch hỏng. Chưa có mạch nào chạy trên chip thật.
+
+Máy IBM vẫn dùng được khi truy cập được tài khoản IBM Quantum: thêm `--device ibm_kingston` vào `check`, `plan`, `real` và
+`--fake FakeKingston` vào `sim`. Một bước gán mặc định cần 13 job, khoảng 5,5 phút QPU theo công thức ước nhanh của IBM (2 giây
+mỗi job cộng 0,35 ms mỗi shot), vừa trong 10 phút miễn phí mỗi 28 ngày của gói Open. Trọn thuật toán của riêng pipeline gốc
+(q1:1, 150 bản ghi IRIS, 5 vòng) đã cần khoảng 14 phút QPU, nên phần máy thật mặc định là một bước gán trên 12 bản ghi; `--full`
+chạy trọn thuật toán trên dữ liệu đã giảm bằng hướng E.
 
 Hai lệnh cũ vẫn dùng được, mỗi vòng gán chờ kết quả rồi mới đi tiếp và không lưu dở dang:
 

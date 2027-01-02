@@ -17,8 +17,8 @@ Thứ tự bit đo giống code gốc: bit 0 = r (nếu có), rồi a, rồi cá
 import math
 
 import numpy as np
-from qiskit.circuit.library import DiagonalGate, UCRYGate, UniformSuperpositionGate
-
+from qiskit.circuit.library import DiagonalGate, UCRYGate
+from qiskit.circuit.library.data_preparation import UniformSuperpositionGate      # Qiskit < 2.4 chưa đưa ra ngoài
 
 # =============================================================================================
 # 1. Các hàm của code gốc (FF-QRAM)

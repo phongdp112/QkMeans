@@ -1,0 +1,14 @@
+# Môi trường để chạy trên máy thật của Quantum Inspire (Tuna-17). Cần Python 3.12 hoặc 3.13.
+# Chạy được cả mọi phần giả lập, nên chỉ cần một môi trường này. Tách khỏi requirements-lock.txt vì thư viện
+# qiskit-quantuminspire chỉ nhận Qiskit dưới 2.4.
+qiskit==2.3.1
+qiskit-quantuminspire==0.18.7
+quantuminspire==4.3.0
+qiskit-aer==0.18.4
+qiskit-ibm-runtime==0.53.0
+numpy==2.5.5
+pandas==3.1.2
+scipy==1.18.1
+scikit-learn==1.10.0
+matplotlib==3.11.2
+pytest==9.2.0
